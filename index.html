@@ -1,0 +1,192 @@
+<!DOCTYPE html>
+<html lang="hi-Latn">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>File Share - iPhone aur Android</title>
+<style>
+:root{--bg:#f4f5f7;--card:#fff;--tx:#15171a;--mut:#667085;--ac:#1d64f2;--line:#e4e7ec}
+@media (prefers-color-scheme:dark){:root{--bg:#0f1115;--card:#191c22;--tx:#eef0f3;--mut:#98a2b3;--line:#2b303a}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--tx);font:16px/1.45 system-ui,sans-serif}
+main{max-width:480px;margin:0 auto;padding:16px}
+h1{font-size:22px;margin:8px 0}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px;margin:12px 0}
+.mut{color:var(--mut);font-size:14px}
+button,.btn{display:block;width:100%;padding:13px;border:0;border-radius:10px;background:var(--ac);color:#fff;font:600 16px system-ui,sans-serif;text-align:center;text-decoration:none;margin-top:10px;cursor:pointer}
+button.alt,.btn.alt{background:transparent;color:var(--ac);border:1px solid var(--ac)}
+input[type=text]{width:100%;padding:12px;border-radius:10px;border:1px solid var(--line);background:transparent;color:inherit;font-size:22px;text-align:center;letter-spacing:4px;text-transform:uppercase}
+#code{font-size:34px;font-weight:700;letter-spacing:6px;text-align:center}
+#qr{display:flex;justify-content:center;margin:12px 0}
+#qr img,#qr canvas{background:#fff;padding:8px;border-radius:8px}
+.item{border-top:1px solid var(--line);padding:12px 0;overflow-wrap:anywhere}
+progress{width:100%;height:8px}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<main>
+<h1>File Share</h1>
+<p class="mut" id="status">Server se jud raha hai...</p>
+
+<section id="pair">
+  <div class="card">
+    <b>1. Dusre phone se ye QR scan karo</b>
+    <div id="qr"></div>
+    <div id="code">------</div>
+    <button class="alt" id="copy">Link copy karo</button>
+  </div>
+  <div class="card">
+    <b>Ya dusre phone ka code yahan daalo</b>
+    <p><input type="text" id="join" maxlength="6" autocomplete="off" autocapitalize="characters" aria-label="Code"></p>
+    <button id="joinBtn">Connect</button>
+  </div>
+</section>
+
+<section id="share" hidden>
+  <div class="card">
+    <label class="btn">File / photo / video chuno<input type="file" id="files" multiple hidden></label>
+    <p class="mut">Transfer ke time dono phone mein ye page khula rakho. iPhone se original quality ke liye "Choose File" (Files app) se bhejo.</p>
+  </div>
+  <div class="card"><b>Transfers</b><div id="list"></div></div>
+</section>
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const PREFIX = 'rfs1-', CHUNK = 64 * 1024;
+const ABC = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+const myCode = Array.from(crypto.getRandomValues(new Uint8Array(6)), n => ABC[n % 32]).join('');
+let conn = null, incoming = null, queue = Promise.resolve(), nextId = 0;
+const outgoing = new Map();
+const status = t => $('status').textContent = t;
+
+const peer = new Peer(PREFIX + myCode, window.PEER_OPTS || {});
+peer.on('open', () => {
+  $('code').textContent = myCode;
+  const link = location.href.split('#')[0] + '#' + myCode;
+  if (window.QRCode && !$('qr').firstChild) new QRCode($('qr'), { text: link, width: 190, height: 190 });
+  $('copy').onclick = () => navigator.clipboard.writeText(link).then(() => $('copy').textContent = 'Copy ho gaya');
+  if (conn && conn.open) return;
+  status('Taiyaar. Dusre phone ko jodo.');
+  const other = location.hash.slice(1);
+  if (other) { history.replaceState(null, '', location.pathname + location.search); join(other); }
+});
+peer.on('connection', c => {
+  if (conn && conn.open) { c.on('open', () => c.close()); return; }
+  setup(c);
+});
+peer.on('disconnected', () => { if (!peer.destroyed) setTimeout(() => peer.disconnected && peer.reconnect(), 1500); });
+peer.on('error', e => status(e.type === 'peer-unavailable'
+  ? 'Ye code nahi mila. Dusre phone ka page khula hai? Code check karo.'
+  : 'Connection error: ' + e.type + '. Page reload karo.'));
+
+function join(code) {
+  code = code.trim().toUpperCase();
+  if (code.length !== 6 || code === myCode) return status('Dusre phone ka 6 akshar wala code daalo.');
+  status('Connect ho raha hai...');
+  const c = peer.connect(PREFIX + code, { reliable: true, serialization: 'raw' });
+  setup(c);
+  setTimeout(() => { if (!c.open) status('Connect nahi hua. Dono ko same WiFi ya hotspot par rakh ke dobara try karo.'); }, 15000);
+}
+$('joinBtn').onclick = () => join($('join').value);
+
+function setup(c) {
+  c.on('open', () => {
+    conn = c; $('pair').hidden = true; $('share').hidden = false;
+    status('Connected. Dono taraf se file bhej sakte ho.');
+  });
+  c.on('data', onData);
+  c.on('close', () => lost(c));
+  c.on('iceStateChanged', s => { if (s === 'failed' || s === 'disconnected') status('Connection kamzor hai...'); if (s === 'failed') lost(c); });
+}
+
+function lost(c) {
+  if (conn !== c) return;
+  conn = null; incoming = null;
+  outgoing.forEach(r => r.note.textContent = 'Ruk gaya. Dobara bhejo.');
+  outgoing.clear();
+  $('pair').hidden = false;
+  status('Connection toot gaya. Dobara jodo.');
+}
+
+function row(title) {
+  const div = document.createElement('div'); div.className = 'item';
+  const name = document.createElement('div'); name.textContent = title;
+  const bar = document.createElement('progress'); bar.max = 1; bar.value = 0;
+  const note = document.createElement('div'); note.className = 'mut';
+  div.append(name, bar, note); $('list').prepend(div);
+  return { div, bar, note };
+}
+const mb = n => (n / 1048576).toFixed(n < 10485760 ? 2 : 1) + ' MB';
+
+$('files').onchange = e => {
+  for (const file of e.target.files) {
+    const id = ++nextId, r = row('Bhej rahe: ' + file.name), c = conn;
+    r.note.textContent = 'Line mein...';
+    outgoing.set(id, r);
+    queue = queue.then(() => send(c, id, file, r)).catch(() => r.note.textContent = 'Fail hua. Dobara bhejo.');
+  }
+  e.target.value = '';
+};
+
+async function send(c, id, file, r) {
+  if (!c || !c.open) throw new Error('closed');
+  const lock = await navigator.wakeLock?.request('screen').catch(() => null);
+  try {
+    c.send(JSON.stringify({ t: 'file', id, name: file.name, type: file.type, size: file.size }));
+    const dc = c.dataChannel;
+    for (let at = 0; at < file.size; at += 1048576) {
+      const block = await file.slice(at, at + 1048576).arrayBuffer();
+      for (let i = 0; i < block.byteLength; i += CHUNK) {
+        while (c.open && dc.bufferedAmount > 4 * 1048576) await new Promise(ok => setTimeout(ok, 20));
+        if (!c.open) throw new Error('closed');
+        c.send(block.slice(i, i + CHUNK));
+      }
+      r.bar.value = Math.min(at + block.byteLength, file.size) / file.size;
+      r.note.textContent = mb(file.size * r.bar.value) + ' / ' + mb(file.size);
+    }
+    c.send(JSON.stringify({ t: 'end', id }));
+  } finally { lock?.release(); }
+}
+
+function onData(d) {
+  if (typeof d === 'string') {
+    const m = JSON.parse(d);
+    if (m.t === 'file') {
+      incoming = { ...m, got: 0, parts: [], buf: [], bufSize: 0, r: row('Aa rahi: ' + m.name) };
+    } else if (m.t === 'end' && incoming) finish();
+    else if (m.t === 'ok' && outgoing.has(m.id)) {
+      const r = outgoing.get(m.id);
+      r.bar.value = 1; r.note.textContent = 'Pahunch gayi (poori file)';
+      outgoing.delete(m.id);
+    }
+    return;
+  }
+  const f = incoming; if (!f) return;
+  f.buf.push(d); f.bufSize += d.byteLength; f.got += d.byteLength;
+  if (f.bufSize >= 8 * 1048576) { f.parts.push(new Blob(f.buf)); f.buf = []; f.bufSize = 0; }
+  f.r.bar.value = f.size ? f.got / f.size : 1;
+  f.r.note.textContent = mb(f.got) + ' / ' + mb(f.size);
+}
+
+function finish() {
+  const f = incoming; incoming = null;
+  if (f.got !== f.size) { f.r.note.textContent = 'File adhoori aayi. Dobara mangwao.'; return; }
+  const file = new File([...f.parts, ...f.buf], f.name, { type: f.type || 'application/octet-stream' });
+  f.r.bar.value = 1; f.r.note.textContent = 'Mil gayi: ' + mb(f.size);
+  const a = document.createElement('a');
+  a.className = 'btn'; a.textContent = 'Download'; a.download = f.name; a.href = URL.createObjectURL(file);
+  f.r.div.append(a);
+  if (navigator.canShare && navigator.canShare({ files: [file] })) {
+    const b = document.createElement('button'); b.className = 'alt'; b.textContent = 'Share / Gallery mein save';
+    b.onclick = () => navigator.share({ files: [file] }).catch(() => {});
+    f.r.div.append(b);
+  }
+  conn?.send(JSON.stringify({ t: 'ok', id: f.id }));
+}
+</script>
+</body>
+</html>
